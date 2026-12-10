@@ -82,8 +82,8 @@ def test_incremental_with_last_point_watermark_and_data_read():
         '$match': {'$or': [{'createdDate': {'$gte': '2025-12-31'}}, {'updatedDate': {'$gte': '2025-12-31'}}]}
     }
     assert wm[1] == {'$match': {'x': {'$exists': True}}}
-    assert wm[2]['$group']['_mk_m0'] == {'$max': '$createdDate'}
-    assert wm[2]['$group']['_mk_m1'] == {'$max': '$updatedDate'}
+    assert wm[2]['$group']['_mk_m0'] == {'$max': {'$toLong': '$createdDate'}}
+    assert wm[2]['$group']['_mk_m1'] == {'$max': {'$toLong': '$updatedDate'}}
     # data read: same filter, no $group, table partitioner untouched
     data = _pipeline(data_reader)
     assert data == wm[:2]
@@ -137,3 +137,12 @@ def test_datetime_watermark_uses_extended_json_date():
             ]
         }
     }
+
+
+def test_epoch_millis_watermark_is_utc_with_offset():
+    ext = _extractor()
+    spark = _spark(row={'_id': None, '_mk_m0': 1767225600000, '_mk_m1': 1767312000000})
+
+    result = ext.extract(_table(), spark, last_point=None)
+
+    assert result.last_point_value == '2026-01-02 00:00:00.000000+00'

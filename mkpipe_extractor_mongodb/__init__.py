@@ -123,10 +123,18 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         Single partition, single row — a tiny index-backed aggregation instead
         of a Spark-side agg over the full extraction df.
         """
+        tz_aware = self.resolve_tz_aware(table, spark)
         group_stage = {
             '$group': {
                 '_id': None,
-                **{f'_mk_m{i}': {'$max': f'${c}'} for i, c in enumerate(table.iterate_columns)},
+                **{
+                    f'_mk_m{i}': (
+                        {'$max': {'$toLong': f'${c}'}}
+                        if tz_aware
+                        else {'$max': f'${c}'}
+                    )
+                    for i, c in enumerate(table.iterate_columns)
+                },
             }
         }
         row = (
@@ -138,7 +146,14 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
             return None
         values = [row[f'_mk_m{i}'] for i in range(len(table.iterate_columns))]
         values = [v for v in values if v is not None]
-        return self.format_watermark(max(values), table, spark) if values else None
+        if not values:
+            return None
+        value = max(values)
+        if tz_aware and isinstance(value, (int, float)):
+            # $toLong returns epoch milliseconds; the watermark contract uses
+            # epoch microseconds.
+            value = int(value) * 1000
+        return self.format_watermark(value, table, spark)
 
     def detect_tz_aware(self, table, spark):
         """BSON Date is UTC."""
