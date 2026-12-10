@@ -125,7 +125,11 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
             return None
         values = [row[f'_mk_m{i}'] for i in range(len(table.iterate_columns))]
         values = [v for v in values if v is not None]
-        return str(max(values)) if values else None
+        return self.format_watermark(max(values), table, spark) if values else None
+
+    def detect_tz_aware(self, table, spark):
+        """BSON Date is UTC."""
+        return table.iterate_column_type == 'datetime'
 
     def extract(self, table: TableConfig, spark, last_point: Optional[str] = None) -> ExtractResult:
         if _is_tls_insecure(self.mongo_uri):
@@ -151,6 +155,9 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
                 if table.filter_upper_bound is not None:
                     match_conditions['$lt'] = table.filter_upper_bound
             else:
+                # The connector serializes the pipeline to JSON, so the
+                # watermark must stay a string (a datetime is not JSON
+                # serializable). Mongo compares BSON dates in UTC.
                 match_conditions['$gte'] = last_point
             if is_multi:
                 incremental_stage = {'$match': {'$or': [{col: dict(match_conditions)} for col in columns]}}

@@ -2,10 +2,10 @@ from setuptools import setup, find_packages
 
 setup(
     name='mkpipe-extractor-mongodb',
-    version='0.14.0',
+    version='0.15.0',
     license='Apache License 2.0',
     packages=find_packages(),
-    install_requires=['mkpipe'],
+    install_requires=['mkpipe>=0.36.1'],
     include_package_data=True,
     entry_points={
         'mkpipe.extractors': [
