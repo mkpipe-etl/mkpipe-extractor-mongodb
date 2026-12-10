@@ -1,3 +1,4 @@
+import re
 import json
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
@@ -104,6 +105,18 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
             reader = reader.option('aggregation.pipeline', json.dumps(pipeline_stages))
         return reader
 
+
+    def _watermark_match_value(self, value, table):
+        """Render a watermark as an extended-JSON date for BSON date fields."""
+        if table.iterate_column_type != 'datetime' or not value:
+            return value
+        text = str(value).strip().replace(' ', 'T', 1)
+        if not re.search(r'[T ]\d{2}:\d{2}.*(?:Z|[+-]\d{2}(?::?\d{2})?)$', text):
+            return value
+        if text.endswith('+00'):
+            text = text[:-3] + 'Z'
+        return {'$date': text}
+
     def _watermark(self, spark, table: TableConfig, base_stages: list) -> Optional[str]:
         """Resolve max(iterate_column) server-side over the same filter as extraction.
 
@@ -155,10 +168,13 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
                 if table.filter_upper_bound is not None:
                     match_conditions['$lt'] = table.filter_upper_bound
             else:
-                # The connector serializes the pipeline to JSON, so the
-                # watermark must stay a string (a datetime is not JSON
-                # serializable). Mongo compares BSON dates in UTC.
-                match_conditions['$gte'] = last_point
+                # The connector serializes the pipeline to JSON, so a Python
+                # datetime cannot be used directly. Extended JSON ($date) is
+                # the canonical form for BSON date fields; plain string or
+                # numeric watermarks stay as-is.
+                match_conditions['$gte'] = self._watermark_match_value(
+                    last_point, table
+                )
             if is_multi:
                 incremental_stage = {'$match': {'$or': [{col: dict(match_conditions)} for col in columns]}}
             else:

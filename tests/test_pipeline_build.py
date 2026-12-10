@@ -120,3 +120,20 @@ def test_empty_first_run_returns_df_with_no_last_point():
     assert result.df is not None  # empty full load still reaches loader
     assert result.last_point_value is None
     assert result.write_mode == 'overwrite'
+
+
+def test_datetime_watermark_uses_extended_json_date():
+    ext = _extractor()
+    spark = _spark(row={'_id': None, '_mk_m0': '2026-01-01', '_mk_m1': '2026-01-02'})
+
+    ext.extract(_table(), spark, last_point='2025-12-31 00:00:00.000000+00')
+
+    wm = _pipeline(spark.readers[0])
+    assert wm[0] == {
+        '$match': {
+            '$or': [
+                {'createdDate': {'$gte': {'$date': '2025-12-31T00:00:00.000000Z'}}},
+                {'updatedDate': {'$gte': {'$date': '2025-12-31T00:00:00.000000Z'}}},
+            ]
+        }
+    }
