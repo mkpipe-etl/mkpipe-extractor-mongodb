@@ -81,6 +81,15 @@ Generated aggregation pipeline:
 
 Both fields should be indexed for optimal performance.
 
+`iterate_column_type: datetime` is a hint, not the stored type. The extractor
+probes the BSON type of each iterate column from one sample document:
+
+- BSON `date` fields: the watermark is read as epoch milliseconds and the
+  filter uses extended JSON (`{"$date": "<utc>"}`).
+- Fields stored as strings: `$max` and the filter compare the raw string, so
+  ISO-8601 values such as `"2020-01-03T16:55:38.620-05:00"` work unchanged.
+  No `$toLong` conversion is issued, which would fail on DocumentDB.
+
 ### Custom Aggregation Pipeline
 
 ```yaml

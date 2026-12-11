@@ -76,6 +76,7 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
             f'@{connection.host}:{connection.port or 27017}/{connection.database}'
         )
         self.database = connection.database
+        self._bson_types = {}
 
     def _make_reader(
         self,
@@ -106,16 +107,62 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         return reader
 
 
-    def _watermark_match_value(self, value, table):
+    def _bson_type(self, spark, table: TableConfig, column: str) -> Optional[str]:
+        """Stored BSON type of *column*, from one non-null sample document.
+
+        ``iterate_column_type`` is a config hint, not the stored type: the same
+        logical datetime can live in MongoDB as a BSON Date or as a string.
+        """
+        cache_key = (table.target_name, column)
+        if cache_key in self._bson_types:
+            return self._bson_types[cache_key]
+        stages = [
+            {'$match': {column: {'$ne': None}}},
+            {'$limit': 1},
+            {'$project': {'_id': 0, '_mk_t': {'$type': f'${column}'}}},
+        ]
+        row = (
+            self._make_reader(spark, table, stages, single_partition=True)
+            .load()
+            .first()
+        )
+        bson_type = row['_mk_t'] if row is not None else None
+        self._bson_types[cache_key] = bson_type
+        return bson_type
+
+    def _date_columns(self, spark, table: TableConfig) -> set:
+        """Iterate columns actually stored as BSON Date in the source."""
+        if table.iterate_column_type != 'datetime':
+            return set()
+        return {
+            column
+            for column in table.iterate_columns
+            if self._bson_type(spark, table, column) == 'date'
+        }
+
+    def _watermark_match_value(self, value, date_column: bool):
         """Render a watermark as an extended-JSON date for BSON date fields."""
-        if table.iterate_column_type != 'datetime' or not value:
+        if not date_column or not value:
             return value
         text = str(value).strip().replace(' ', 'T', 1)
-        if not re.search(r'[T ]\d{2}:\d{2}.*(?:Z|[+-]\d{2}(?::?\d{2})?)$', text):
+        if not re.search(r'T\d{2}:\d{2}', text):
             return value
         if text.endswith('+00'):
             text = text[:-3] + 'Z'
+        elif not re.search(r'(?:Z|[+-]\d{2}(?::?\d{2})?)$', text):
+            text += 'Z'
         return {'$date': text}
+
+    def _range_conditions(self, table: TableConfig, last_point: Optional[str], date_column: bool) -> dict:
+        """$gte/$lt conditions for one iterate column."""
+        if table.filter_lower_bound is not None or table.filter_upper_bound is not None:
+            conditions = {}
+            if table.filter_lower_bound is not None:
+                conditions['$gte'] = table.filter_lower_bound
+            if table.filter_upper_bound is not None:
+                conditions['$lt'] = table.filter_upper_bound
+            return conditions
+        return {'$gte': self._watermark_match_value(last_point, date_column)}
 
     def _watermark(self, spark, table: TableConfig, base_stages: list) -> Optional[str]:
         """Resolve max(iterate_column) server-side over the same filter as extraction.
@@ -123,14 +170,14 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         Single partition, single row — a tiny index-backed aggregation instead
         of a Spark-side agg over the full extraction df.
         """
-        tz_aware = self.resolve_tz_aware(table, spark)
+        date_columns = self._date_columns(spark, table)
         group_stage = {
             '$group': {
                 '_id': None,
                 **{
                     f'_mk_m{i}': (
                         {'$max': {'$toLong': f'${c}'}}
-                        if tz_aware
+                        if c in date_columns
                         else {'$max': f'${c}'}
                     )
                     for i, c in enumerate(table.iterate_columns)
@@ -144,20 +191,26 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         )
         if row is None:
             return None
-        values = [row[f'_mk_m{i}'] for i in range(len(table.iterate_columns))]
-        values = [v for v in values if v is not None]
+        values = []
+        for i, column in enumerate(table.iterate_columns):
+            value = row[f'_mk_m{i}']
+            if value is None:
+                continue
+            if column in date_columns and isinstance(value, (int, float)):
+                # $toLong returns epoch milliseconds; the watermark contract
+                # uses epoch microseconds.
+                value = int(value) * 1000
+            values.append(value)
         if not values:
             return None
-        value = max(values)
-        if tz_aware and isinstance(value, (int, float)):
-            # $toLong returns epoch milliseconds; the watermark contract uses
-            # epoch microseconds.
-            value = int(value) * 1000
-        return self.format_watermark(value, table, spark)
+        return self.format_watermark(max(values), table, spark)
 
-    def detect_tz_aware(self, table, spark):
-        """BSON Date is UTC."""
-        return table.iterate_column_type == 'datetime'
+    def detect_tz_aware(self, table, spark) -> bool:
+        """True only when every iterate column is stored as a BSON Date."""
+        columns = table.iterate_columns
+        if not columns:
+            return False
+        return len(self._date_columns(spark, table)) == len(columns)
 
     def extract(self, table: TableConfig, spark, last_point: Optional[str] = None) -> ExtractResult:
         if _is_tls_insecure(self.mongo_uri):
@@ -174,26 +227,28 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         has_static_bounds = table.filter_lower_bound is not None or table.filter_upper_bound is not None
         columns = table.iterate_columns
         is_multi = table.is_multi_iterate_column
+        date_columns = self._date_columns(spark, table) if is_incremental else set()
 
         if is_incremental and (has_static_bounds or last_point):
-            match_conditions = {}
-            if has_static_bounds:
-                if table.filter_lower_bound is not None:
-                    match_conditions['$gte'] = table.filter_lower_bound
-                if table.filter_upper_bound is not None:
-                    match_conditions['$lt'] = table.filter_upper_bound
-            else:
-                # The connector serializes the pipeline to JSON, so a Python
-                # datetime cannot be used directly. Extended JSON ($date) is
-                # the canonical form for BSON date fields; plain string or
-                # numeric watermarks stay as-is.
-                match_conditions['$gte'] = self._watermark_match_value(
-                    last_point, table
-                )
+            # The connector serializes the pipeline to JSON, so a Python
+            # datetime cannot be used directly. Extended JSON ($date) is the
+            # canonical form for BSON date fields; plain string or numeric
+            # watermarks stay as-is.
             if is_multi:
-                incremental_stage = {'$match': {'$or': [{col: dict(match_conditions)} for col in columns]}}
+                incremental_stage = {'$match': {'$or': [
+                    {
+                        column: self._range_conditions(
+                            table, last_point, column in date_columns
+                        )
+                    }
+                    for column in columns
+                ]}}
             else:
-                incremental_stage = {'$match': {columns[0]: match_conditions}}
+                incremental_stage = {'$match': {
+                    columns[0]: self._range_conditions(
+                        table, last_point, columns[0] in date_columns
+                    )
+                }}
             # Prepend (not append): the connector's partitioner counts documents
             # using only the FIRST $match stage (PartitionerHelper.matchQuery).
             # Putting the incremental date range first keeps partition planning
