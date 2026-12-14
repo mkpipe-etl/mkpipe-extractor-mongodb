@@ -90,6 +90,23 @@ probes the BSON type of each iterate column from one sample document:
   ISO-8601 values such as `"2020-01-03T16:55:38.620-05:00"` work unchanged.
   No `$toLong` conversion is issued, which would fail on DocumentDB.
 
+### UTC Datetime Watermark
+
+To compare BSON Date and ISO-8601 string iterate values on one UTC timeline,
+opt in with the `mongodb_utc_watermark` table tag:
+
+```yaml
+tags:
+  - mongodb_utc_watermark
+```
+
+String source values must use `YYYY-MM-DDTHH:MM:SS[.sss]` with `Z`, `+HH:MM`,
+or `-HH:MM` offset (ASCII `+` / `-`) and no sub-millisecond precision. BSON
+Date values are also supported. Static and last-point bounds require an
+explicit offset and no sub-millisecond precision. Bounds are half-open
+(`>= lower`, `< upper`); malformed candidate values fail conversion. Reconcile
+historical data and replay the checkpoint before enabling this mode.
+
 ### Custom Aggregation Pipeline
 
 ```yaml

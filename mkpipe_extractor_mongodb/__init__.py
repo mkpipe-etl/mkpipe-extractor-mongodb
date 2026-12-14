@@ -7,6 +7,8 @@ from mkpipe.spark.base import BaseExtractor
 from mkpipe.models import ConnectionConfig, ExtractResult, TableConfig
 from mkpipe.utils import get_logger
 
+from . import _utc_watermark
+
 JAR_PACKAGES = ['org.mongodb.spark:mongo-spark-connector_2.13:10.5.0']
 
 logger = get_logger(__name__)
@@ -227,9 +229,25 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         has_static_bounds = table.filter_lower_bound is not None or table.filter_upper_bound is not None
         columns = table.iterate_columns
         is_multi = table.is_multi_iterate_column
-        date_columns = self._date_columns(spark, table) if is_incremental else set()
+        use_utc_watermark = (
+            is_incremental
+            and table.iterate_column_type == 'datetime'
+            and _utc_watermark.TAG in table.tags
+        )
+        date_columns = (
+            self._date_columns(spark, table)
+            if is_incremental and not use_utc_watermark
+            else set()
+        )
 
-        if is_incremental and (has_static_bounds or last_point):
+        if use_utc_watermark:
+            lower = table.filter_lower_bound if has_static_bounds else last_point
+            upper = table.filter_upper_bound
+            pipeline_stages, watermark_names = _utc_watermark.build_pipeline(
+                columns, pipeline_stages, lower, upper
+            )
+            write_mode = 'append' if has_static_bounds or last_point else 'overwrite'
+        elif is_incremental and (has_static_bounds or last_point):
             # The connector serializes the pipeline to JSON, so a Python
             # datetime cannot be used directly. Extended JSON ($date) is the
             # canonical form for BSON date fields; plain string or numeric
@@ -259,7 +277,32 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
             write_mode = 'overwrite'
 
         last_point_value = None
-        if is_incremental:
+        if use_utc_watermark:
+            row = (
+                self._make_reader(
+                    spark,
+                    table,
+                    pipeline_stages
+                    + [_utc_watermark.watermark_group(watermark_names, upper)],
+                    single_partition=True,
+                )
+                .load()
+                .first()
+            )
+            last_point_value = _utc_watermark.format_watermark(row, watermark_names)
+            if last_point_value is None:
+                if write_mode == 'overwrite':
+                    logger.info(
+                        {'table': table.target_name, 'status': 'empty_source_initial_load'}
+                    )
+                else:
+                    logger.info({'table': table.target_name, 'status': 'no_new_data'})
+                    return ExtractResult(
+                        df=None,
+                        write_mode=write_mode,
+                        last_point_value=last_point,
+                    )
+        elif is_incremental:
             last_point_value = self._watermark(spark, table, pipeline_stages)
             if last_point_value is None:
                 if write_mode == 'overwrite':
@@ -268,7 +311,13 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
                     logger.info({'table': table.target_name, 'status': 'no_new_data'})
                     return ExtractResult(df=None, write_mode=write_mode)
 
-        df = self._make_reader(spark, table, pipeline_stages).load()
+        if use_utc_watermark:
+            data_stages = pipeline_stages + [
+                {'$project': dict.fromkeys(watermark_names, 0)}
+            ]
+            df = self._make_reader(spark, table, data_stages).load()
+        else:
+            df = self._make_reader(spark, table, pipeline_stages).load()
 
         logger.info({
             'table': table.target_name,
