@@ -229,10 +229,15 @@ class MongoDBExtractor(BaseExtractor, variant='mongodb'):
         has_static_bounds = table.filter_lower_bound is not None or table.filter_upper_bound is not None
         columns = table.iterate_columns
         is_multi = table.is_multi_iterate_column
+        utc_watermark_enabled = (
+            table.mongodb_utc_watermark_mode
+            if 'mongodb_utc_watermark_mode' in table.model_fields_set
+            else _utc_watermark.TAG in table.tags
+        )
         use_utc_watermark = (
             is_incremental
             and table.iterate_column_type == 'datetime'
-            and _utc_watermark.TAG in table.tags
+            and utc_watermark_enabled
         )
         date_columns = (
             self._date_columns(spark, table)

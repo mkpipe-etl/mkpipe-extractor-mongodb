@@ -75,6 +75,7 @@ When a collection has both `createdDate` and `updatedDate` fields, you can track
 ```
 
 Generated aggregation pipeline:
+
 ```json
 {"$match": {"$or": [{"createdDate": {"$gte": "<last_point>"}}, {"updatedDate": {"$gte": "<last_point>"}}]}}
 ```
@@ -93,12 +94,16 @@ probes the BSON type of each iterate column from one sample document:
 ### UTC Datetime Watermark
 
 To compare BSON Date and ISO-8601 string iterate values on one UTC timeline,
-opt in with the `mongodb_utc_watermark` table tag:
+set the MongoDB table option on an incremental datetime table:
 
 ```yaml
-tags:
-  - mongodb_utc_watermark
+mongodb_utc_watermark_mode: true
 ```
+
+The option defaults to `false`. It requires a mkpipe core that supports
+`mongodb_utc_watermark_mode` in `TableConfig`. The old
+`mongodb_utc_watermark` table tag is still supported when the option is
+omitted, including on older mkpipe cores. Explicit `false` overrides the tag.
 
 String source values must use `YYYY-MM-DDTHH:MM:SS[.sss]` with `Z`, `+HH:MM`,
 or `-HH:MM` offset (ASCII `+` / `-`) and no sub-millisecond precision. BSON
@@ -202,7 +207,7 @@ You can set the partitioner per-table (as shown above) or per-connection via `ex
 | `name`                | string                 | required | MongoDB collection name                          |
 | `target_name`         | string                 | required | Destination table/collection name                |
 | `replication_method`  | `full` / `incremental` | `full`   | Replication strategy                             |
-| `iterate_column`      | string or list         | —        | Column(s) for incremental watermark. String for single column, list for multi-column OR logic |
+| `iterate_column`      | string or list         | —        | One or more incremental watermark columns        |
 | `iterate_column_type` | string                 | —        | Type hint for watermark column                   |
 | `custom_query`        | string                 | —        | MongoDB aggregation pipeline (JSON array string) |
 | `partitioner`         | string                 | —        | MongoDB Spark partitioner class name             |

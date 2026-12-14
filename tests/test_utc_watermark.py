@@ -229,3 +229,25 @@ def test_invalid_bounds_fail_before_query(field, value):
         _extractor().extract(_table(**{field: value}), spark)
 
     assert not spark.readers
+
+
+@pytest.mark.parametrize(
+    ('mode', 'tags', 'utc'),
+    [
+        (True, [], True),
+        (False, [_utc_watermark.TAG], False),
+        (None, [], False),
+    ],
+)
+def test_table_watermark_mode_takes_precedence(mode, tags, utc):
+    spark = _spark()
+    options = {} if mode is None else {'mongodb_utc_watermark_mode': mode}
+    table = _table(tags=tags, **options)
+    extractor = _extractor()
+    if not utc:
+        # Isolate the legacy source-type probe; its behavior is covered separately.
+        extractor._date_columns = MagicMock(return_value=set())
+
+    extractor.extract(table, spark, last_point='2020-01-02T03:04:05.678+00:00')
+    pipeline = _pipeline(spark.readers[0])
+    assert any('$addFields' in stage for stage in pipeline) is utc
